@@ -1,0 +1,535 @@
+---
+title: "R Notebook"
+output: html_notebook
+---
+
+## Notes: 
+
+EDA: strong (weekly) seasonal trend, no linear trend, stable variable
+
+
+Models Tested (17 total):
+
+  - Benchmark Models (naive, seasonal naive, drift, average)
+  - Classical Decomposition
+      - Seasonal Component: seasonal naive
+      - Seasonally Adjusted Component: naive, drift, average, holts method, simple exponential smoothing (used CV to determine best-SES)
+  - STL Decomposition (default mstl parameters)
+      - Seasonal Component: seasonal naive
+      - Seasonally Adjusted Component: naive, drift, average, holts method, simple exponential smoothing (used CV to determine best-SES)
+  - Holt-Winters Method
+  - ETS
+  - ARIMA
+
+
+Model Selection:
+
+  - Decomposition:
+      We cannot use X11 or SEATS decomposition because our data is not monthly or quarterly.
+  - We can only use Simple Exponential Smoothing or Holt's Linear Method on on seasonally adjusted data (SES is ok because we do not have a linear trend in our data)
+  - ARIMA:
+      Stationary after 1 seasonal diff--> D=1
+      Using autoarima because all models we experimented with produced similar results
+  - RMSE as accuracy measure to compare models
+  - Not using Box-Cox Transformation because our data has stable variance (trying transformation with naive method more than doubled error)
+
+
+Model Performance:
+
+
+Next Steps:
+  - Expand scope to include all models, all stores
+  - Perform (dynamic) regression model to include factors such as promotions and oil prices
+
+
+```{r}
+library(fpp2)
+library(urca)
+library(broom)
+library(dplyr)
+library(ggplot2)
+```
+
+Import data and create time series for Seafood, Store 6
+```{r}
+TrainData = read.csv("C:/Users/rrp2600/Desktop/rproject/train.csv")
+filter.tr <- which(TrainData$store_nbr==6 & TrainData$family=="SEAFOOD")
+seafood_data.tr <- TrainData[filter.tr,]
+seafood <- ts(seafood_data.tr$sales, start=c(1,3),  frequency=7)
+```
+
+Train/test split
+```{r}
+ratio <-0.9
+N <- length(seafood)
+S <- 15
+T <- N-S
+seafood.tr <- head(seafood, T) 
+seafood.ts <- tail(seafood, S) 
+```
+
+## Initialize Base Plot and Data Frames (point forecast, accuracy, and Ljung-BoxTest)
+
+```{r}
+plot.base <- autoplot(window(seafood,start=c(200,1)),xlab="Week",ylab="Sales")
+dates <- seq(as.Date("2017/8/16"), as.Date("2017/8/30"), by="day")
+forecast.df <- data.frame(dates)
+acc.df <- data.frame(matrix(ncol = 0, nrow = 1))
+row.names(acc.df) <- c('RMSE')
+boxtest.df <- data.frame(matrix(ncol = 0, nrow = 1))
+row.names(boxtest.df) <- c('BoxTest PValue')
+```
+
+
+## Explore Data
+
+```{r}
+autoplot(seafood) # Unclear if there is annual seasonality other than zero sales every Jan 1 (National Holiday in Ecuador?)
+Acf(seafood,lag.max=65) # We definitely have a weekly seasonal trend
+Pacf(seafood,lag.max=65)
+```
+
+```{r}
+ggseasonplot(window(seafood,start=c(235,1))) # Obvious seasonality (peak sales on Wednesdays, low sales on Sundays)
+```
+
+## Benchmark Forecasts
+
+```{r}
+seafood.tr.n <- naive(seafood.tr, h = S)
+seafood.tr.sn <- snaive(seafood.tr, h=S)
+seafood.tr.d <- rwf(seafood.tr, h=S,drift=TRUE)
+seafood.tr.m <- meanf(seafood.tr, h=S)
+
+autoplot(window(seafood.tr,start=c(200,1)), series = "Training data",xlab="Week",ylab="Sales")+
+  autolayer(seafood.ts, series = "Testing data")+
+  autolayer(seafood.tr.n, series = "Naive",PI=F)+
+  autolayer(seafood.tr.sn, series="Seasonal Naive",PI=F)+
+  autolayer(seafood.tr.d, series="Drift",PI=F)+
+  autolayer(seafood.tr.m, series="Mean",PI=F)+
+  ggtitle("Benchmark Forecasts")
+
+```
+
+
+For each model, find RMSE on train/test (output= accuracy df), forecast on all data (output= plot, forecast df)
+
+## Naive:
+
+Evaluate with test data
+
+```{r}
+seafood.tr.naive <- naive(seafood.tr,h=S)
+acc.df$naive <- accuracy(seafood.tr.naive, seafood.ts)["Test set","RMSE"]
+invisible(capture.output(p.naive <- pull(tidy(checkresiduals(seafood.tr.naive, plot = FALSE))[,"p.value"])))
+boxtest.df$naive <- p.naive
+print(paste0("RMSE: " , acc.df$naive))
+```
+
+Forecast next 15 days using all data
+
+```{r}
+f.naive <- naive(seafood,h=S)
+plot.naive <- plot.base +
+                  autolayer(f.naive, series = "forecast") +
+                  ggtitle("Naive Forecast")
+forecast.df$naive <- f.naive$mean
+```
+
+```{r}
+plot.naive
+checkresiduals(f.naive) # fails white noise test
+```
+
+BoxCox Transformation more than doubles error. Our model appears to have stable variance so this is not really necessary.
+
+```{r}
+la <- BoxCox.lambda(seafood)
+seafood.tr.n.boxcox <- naive(seafood.tr, h = S, lambda = la, biasadj = TRUE)
+accuracy(seafood.tr.n.boxcox, seafood.ts)
+```
+
+## Seasonal Naive:
+
+Evaluate with test data
+
+```{r}
+seafood.tr.sn <- snaive(seafood.tr,h=S)
+acc.df$seasonal.naive <- accuracy(seafood.tr.sn, seafood.ts)["Test set","RMSE"]
+invisible(capture.output(p.sn <- pull(tidy(checkresiduals(seafood.tr.sn, plot = FALSE))[,"p.value"])))
+boxtest.df$seasonal.naive <- p.sn
+print(paste0("RMSE: " , acc.df$seasonal.naive))
+```
+
+Forecast next 15 days using all data
+
+```{r}
+f.sn <- snaive(seafood,h=S)
+plot.sn <- plot.base +
+                  autolayer(f.sn, series = "forecast") +
+                  ggtitle("Seasonal Naive Forecast")
+forecast.df$seasonal.naive <- f.sn$mean
+```
+
+```{r}
+plot.sn
+checkresiduals(f.sn) # fails white noise test
+```
+
+## Drift:
+
+Evaluate with test data
+
+```{r}
+seafood.tr.drift <- rwf(seafood.tr,h=S,drift=TRUE)
+acc.df$drift <- accuracy(seafood.tr.drift, seafood.ts)["Test set","RMSE"]
+invisible(capture.output(p.drift <- pull(tidy(checkresiduals(seafood.tr.drift, plot = FALSE))[,"p.value"])))
+boxtest.df$drift <- p.drift
+print(paste0("RMSE: " , acc.df$drift))
+```
+
+Forecast next 15 days using all data
+
+```{r}
+f.drift <- rwf(seafood,h=S,drift=TRUE)
+plot.drift <- plot.base +
+                  autolayer(f.drift, series = "forecast") +
+                  ggtitle("Drift Forecast")
+forecast.df$drift <- f.drift$mean
+```
+
+```{r}
+plot.drift
+checkresiduals(f.drift) # fails white noise test
+```
+
+
+## Average:
+
+Evaluate with test data
+
+```{r}
+seafood.tr.avg <- meanf(seafood.tr,h=S)
+acc.df$average <- accuracy(seafood.tr.avg, seafood.ts)["Test set","RMSE"]
+invisible(capture.output(p.avg <- pull(tidy(checkresiduals(seafood.tr.avg, plot = FALSE))[,"p.value"])))
+boxtest.df$average <- p.avg
+print(paste0("RMSE: " , acc.df$average))
+```
+
+Forecast next 15 days using all data
+
+```{r}
+f.avg <- meanf(seafood,h=S)
+plot.avg <- plot.base +
+                  autolayer(f.avg, series = "forecast") +
+                  ggtitle("Average Forecast")
+forecast.df$average <- f.avg$mean
+```
+
+```{r}
+plot.avg
+checkresiduals(f.avg)
+```
+
+
+
+## ARIMA:
+
+Make Stationary. Appears to have stable variable, no trend. Seasonal differencing works.
+
+```{r}
+autoplot(diff(seafood.tr,lag=frequency(seafood.tr)))
+summary(ur.kpss(diff(seafood.tr,lag=frequency(seafood.tr))))
+```
+
+```{r}
+ggtsdisplay(diff(seafood.tr,lag=frequency(seafood.tr)),lag.max = 40)
+```
+
+Manually Test Various Models with first order seasonal diff.
+Start with:
+  q=2 b/c exp decaying PACF and 2 spikes in ACF
+  
+```{r}
+sfit1 <- Arima(seafood.tr, order=c(1,0,2), seasonal=c(0,1,1)) 
+sfit2 <- Arima(seafood.tr, order=c(1,0,2), seasonal=c(1,1,1)) 
+sfit3 <- Arima(seafood.tr, order=c(1,0,2), seasonal=c(2,1,1)) 
+
+
+sfit4 <- Arima(seafood.tr, order=c(2,0,1), seasonal=c(0,1,1)) 
+sfit5 <- Arima(seafood.tr, order=c(2,0,1), seasonal=c(1,1,1)) 
+sfit6 <- Arima(seafood.tr, order=c(2,0,1), seasonal=c(2,1,1)) 
+
+sfit1$aic
+sfit2$aic
+sfit3$aic
+sfit4$aic
+sfit5$aic
+sfit6$aic
+```
+
+Try autoarima
+
+```{r}
+auto.arima(seafood.tr)
+```
+
+Since all produce similar results, let's go with the model created by autoarima: (2,0,1)(2,1,2)
+The residuals look good. (high p-value, normally distributed, mostly within lines)
+
+```{r}
+seafood.tr.autoarima <- Arima(seafood.tr, order=c(2,0,1), seasonal=c(2,1,2))
+checkresiduals(seafood.tr.autoarima)
+```
+
+Evaluate with Test Data:
+
+```{r}
+seafood.tr.arima <- Arima(seafood.tr, order=c(2,0,1), seasonal=c(2,1,2))
+acc.df$arima <- accuracy(forecast(seafood.tr.arima,h=S),seafood.ts)["Test set","RMSE"]
+invisible(capture.output(p.arima <- pull(tidy(checkresiduals(seafood.tr.arima, plot = FALSE))[,"p.value"])))
+boxtest.df$arima <- p.arima
+print(paste0("RMSE: " , acc.df$arima))
+```
+```{r}
+seafood.tr.arima <- Arima(seafood.tr, order=c(2,0,1), seasonal=c(2,1,2))
+      f.arima <- accuracy(forecast(seafood.tr.arima,h=S),seafood.ts)["Test set","RMSE"]
+      f.arima
+```
+
+Forecast next 15 days using all data: 
+
+```{r}
+f.arima <- forecast(Arima(seafood, order=c(2,0,1), seasonal=c(2,1,2)),h=S)
+plot.arima <- plot.base +
+                  autolayer(f.arima, series = "forecast") +
+                  ggtitle("Arima Forecast")
+forecast.df$arima <- f.arima$mean
+```
+
+```{r}
+plot.arima
+```
+
+
+## Holt-Winters:
+
+Evaluate with test data 
+
+```{r}
+seafood.tr.hw <- hw(seafood.tr,h=S)
+acc.df$holtwinters <- accuracy(seafood.tr.hw, seafood.ts)["Test set","RMSE"]
+invisible(capture.output(p.hw <- pull(tidy(checkresiduals(seafood.tr.hw, plot = FALSE))[,"p.value"])))
+boxtest.df$holtwinters <- p.hw
+print(paste0("RMSE: " , acc.df$holtwinters))
+```
+
+Forecast next 15 days using all data
+
+```{r}
+f.hw <- hw(seafood,h=S)
+plot.hw <- plot.base +
+                  autolayer(f.hw, series = "forecast") +
+                  ggtitle("Holt-Winters Forecast")
+forecast.df$holtwinter <- f.hw$mean
+```
+
+```{r}
+plot.hw
+checkresiduals(f.hw)
+```
+
+
+## ETS: (A,N,A) additive error, no linear trend, additive seasonal trend
+
+```{r}
+summary(ets(seafood, model="ZZZ"))
+```
+
+
+Evaluate with test data
+
+```{r}
+seafood.tr.ets <- forecast(ets(seafood.tr, model="ZZZ"),h=S)
+acc.df$ets <- accuracy(seafood.tr.ets, seafood.ts)["Test set","RMSE"]
+invisible(capture.output(p.ets <- pull(tidy(checkresiduals(seafood.tr.ets, plot = FALSE))[,"p.value"])))
+boxtest.df$ets <- p.ets
+print(paste0("RMSE: " , acc.df$ets))
+```
+
+Forecast next 15 days using all data
+
+```{r}
+f.ets <- forecast(ets(seafood, model="ZZZ"),h=S)
+plot.ets <- plot.base +
+                  autolayer(f.ets, series = "forecast") +
+                  ggtitle("ETS Forecast ANA")
+forecast.df$ets <- f.ets$mean
+```
+
+```{r}
+plot.ets
+checkresiduals(f.ets)
+```
+
+
+## Classical Decomposition
+
+```{r}
+autoplot(decompose(seafood.tr, type="additive"),xlab="Week") +
+      ggtitle("Classical Decomposition of Seafood Sales")
+```
+
+```{r}
+seafood.tr.seasadj <- seasadj(decompose(seafood.tr, type="additive"))
+seafood.tr.season <- seasonal(decompose(seafood.tr, type="additive"))
+```
+
+Find best forecast for seasonally adjusted Data using cross validation:
+
+```{r}
+e.naive <- tsCV(seafood.tr.seasadj, naive, h=S)
+e.average <- tsCV(seafood.tr.seasadj, meanf, h=S)
+e.drift <- tsCV(seafood.tr.seasadj, rwf, drift=TRUE, h=S)
+e.holt <- tsCV(seafood.tr.seasadj, holt, h=S)
+e.ses <-tsCV(seafood.tr.seasadj, ses, h=S)
+e.table <- data.frame(naive = sqrt(mean(e.naive^2,na.rm=TRUE)),
+                      average = sqrt(mean(e.average^2,na.rm=TRUE)),
+                      drift = sqrt(mean(e.drift^2,na.rm=TRUE)),
+                      holt = sqrt(mean(e.holt^2,na.rm=TRUE)),
+                      ses = sqrt(mean(e.ses^2,na.rm=TRUE)))
+row.names(e.table) <- "RMSE"
+e.table
+```
+Choose SES to forecast seasonally adjusted data:
+
+Evaluate with test data
+
+```{r}
+seafood.tr.seasadj.ses <- ses(seafood.tr.seasadj, h=S) 
+seafood.tr.season.sn <- snaive(seafood.tr.season, h=S)
+
+error.ses <- seafood.ts - (seafood.tr.seasadj.ses$mean + seafood.tr.season.sn$mean)
+error.ses.RMSE <- sqrt(mean(error.ses^2))
+
+acc.df$classic.decomp.ses <- error.ses.RMSE
+boxtest.df$classic.decomp.ses <- "N/A"
+print(paste0("RMSE: " , error.ses.RMSE))
+```
+
+Forecast next 15 days using all data
+
+```{r}
+seafood.seasadj <- seasadj(decompose(seafood, type="additive"))
+seafood.season <- seasonal(decompose(seafood, type="additive"))
+
+f.seasadj.ses <- ses(seafood.seasadj, h=S) 
+f.season.sn <- snaive(seafood.season, h=S)
+plot.ses <- plot.base +
+                  autolayer(f.seasadj.ses$mean + f.season.sn$mean, series = "forecast") +
+                  ggtitle("Classical Decomposition with SES Forecast")
+forecast.df$classic.decomp.ses <- f.season.sn$mean + f.seasadj.ses$mean
+```
+
+```{r}
+plot.ses
+```
+
+
+## STL Decomposition
+
+```{r}
+seafood.tr.seasadj.stl <- seasadj(mstl(seafood.tr))
+seafood.tr.season.stl <- seasonal(mstl(seafood.tr))
+```
+
+Find best forecast for seasonally adjusted Data using cross validation:
+
+```{r}
+e.naive <- tsCV(seafood.tr.seasadj.stl, naive, h=S)
+e.average <- tsCV(seafood.tr.seasadj.stl, meanf, h=S)
+e.drift <- tsCV(seafood.tr.seasadj.stl, rwf, drift=TRUE, h=S)
+e.holt <- tsCV(seafood.tr.seasadj.stl, holt, h=S)
+e.ses <-tsCV(seafood.tr.seasadj.stl, ses, h=S)
+e.table <- data.frame(naive = sqrt(mean(e.naive^2,na.rm=TRUE)),
+                      average = sqrt(mean(e.average^2,na.rm=TRUE)),
+                      drift = sqrt(mean(e.drift^2,na.rm=TRUE)),
+                      holt = sqrt(mean(e.holt^2,na.rm=TRUE)),
+                      ses = sqrt(mean(e.ses^2,na.rm=TRUE)))
+row.names(e.table) <- "RMSE"
+e.table
+```
+Choose SES to forecast seasonally adjusted data:
+
+Evaluate with test data
+
+```{r}
+seafood.tr.seasadj.stl.ses <- ses(seafood.tr.seasadj.stl, h=S) 
+seafood.tr.season.stl.sn <- snaive(seafood.tr.season.stl, h=S)
+
+error.stl.ses <- seafood.ts - (seafood.tr.seasadj.stl.ses$mean + seafood.tr.season.stl.sn$mean)
+error.stl.ses.RMSE <- sqrt(mean(error.stl.ses^2))
+
+acc.df$stl.decomp.ses <- error.stl.ses.RMSE
+boxtest.df$stl.decomp.ses <- "N/A"
+print(paste0("RMSE: " , error.stl.ses.RMSE))
+```
+
+Forecast next 15 days using all data
+
+```{r}
+seafood.seasadj.stl <- seasadj(mstl(seafood))
+seafood.season.stl <- seasonal(mstl(seafood))
+
+f.seasadj.stl.ses <- ses(seafood.seasadj.stl, h=S) 
+f.season.stl.sn <- snaive(seafood.season.stl, h=S)
+plot.stl.ses <- plot.base +
+                  autolayer(f.seasadj.stl.ses$mean + f.season.stl.sn$mean, series = "forecast") +
+                  ggtitle("STL Decomposition with SES Forecast")
+forecast.df$stl.decomp.ses <- f.season.stl.sn$mean + f.seasadj.stl.ses$mean
+```
+
+```{r}
+plot.stl.ses
+```
+
+
+
+
+
+
+## Data and Plots for RShiny
+
+Point Forecasts:
+
+```{r}
+forecast.df
+```
+Model Accuracy Data Frame:
+
+```{r}
+acc.df
+```
+Ljung Box Test Data Frame:
+
+```{r}
+# Note 0 is <2.2E-16
+boxtest.df
+```
+Plots: 
+
+```{r}
+#plot.arima
+#plot.naive
+#plot.sn
+#plot.drift
+#plot.avg
+#plot.hw
+#plot.ets
+#plot.ses
+#plot.stl.ses
+```
+
+
+
+
